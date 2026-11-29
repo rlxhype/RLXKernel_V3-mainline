@@ -1,85 +1,279 @@
-name: RLXKernel_V3 - A10 (5.10 spoof)
+name: Build RLXKernel_V3-mainline (5.10 VINTF spoof)
 
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [main]
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
-
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [a10]
     steps:
-      - name: Checkout kernel source (submodules: AnyKernel3 + KernelSU)
+      - name: Checkout upstream EurekaV2 source
         uses: actions/checkout@v4
         with:
+          repository: Shaheddan/android_kernel_samsung_exynos7885
+          ref: android-15
           submodules: recursive
+          path: kernel
 
-      - name: Install dependencies
+      - name: Checkout spoof tool (bu repo)
+        uses: actions/checkout@v4
+        with:
+          path: spooftool
+
+      - name: Install dependencies + clang 18
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            build-essential bc bison flex libssl-dev libncurses-dev \
-            libelf-dev wget git python3 xz-utils zip \
-            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+          sudo apt-get install -y flex bison bc libssl-dev libelf-dev zlib1g-dev zstd \
+            clang-18 lld-18 llvm-18 gcc-aarch64-linux-gnu
+          sudo update-alternatives --install /usr/bin/clang clang /usr/bin/clang-18 100 || true
+          git clone --depth 1 https://github.com/Roynas-Android-Playground/kernelbuild_common.git "$RUNNER_TEMP/kbc"
+          echo "PYTHONPATH=$RUNNER_TEMP/kbc" >> "$GITHUB_ENV"
+          PYTHONPATH="$RUNNER_TEMP/kbc" python3 -c "import kernelbuild_common; print('IMPORT OK')"
 
-      - name: Setup Clang
+      - name: Setup toolchain dir + branding
+        working-directory: kernel
         run: |
-          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/clang-r416183b.tar.gz -O clang.tar.gz
-          mkdir -p "$GITHUB_WORKSPACE/clang"
-          tar -xzf clang.tar.gz -C "$GITHUB_WORKSPACE/clang"
-          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
+          mkdir -p toolchain/bin
+          for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-strip llvm-readelf llvm-objdump; do
+            [ -e /usr/bin/$t-18 ] && ln -sf /usr/bin/$t-18 toolchain/bin/$t
+          done
+          [ -e /usr/bin/clang-18 ] && ln -sf /usr/bin/clang-18 toolchain/bin/clang
+          toolchain/bin/clang --version
+          : > localversion
+          : > localversion-cip
+          sed -i 's/^NAME[[:space:]]*=.*/NAME = RLXKernel V3 mainline/' Makefile
+          # android-15 branch ships vendored KernelSU-Next v3.4.0-legacy
+          # (CONFIG_KSU=y, manual hooks) and the One UI 7 sdcard fix.
+          cat > build_kernel.py <<'PYEOF'
+          from kernelbuild_common import KernelBuild, logging
+          from kernelbuild_common.compiler import CompilerClang
+          from argparse import ArgumentParser
+          from pathlib import Path
+          import os
 
-      # ----- 5.10 spoof (uname + vendor modul vermagic bypass) -----
-      - name: Apply 5.10 spoof
+
+          class EurekaKernelBuild(KernelBuild):
+              def __init__(self):
+                  super().__init__(
+                      "RLXKernel_V3-mainline",
+                      arch="arm64",
+                      kernelType="Image",
+                      anykernelDir=Path("AnyKernel3"),
+                  )
+
+              def initArgParser(self) -> ArgumentParser:
+                  parser = super().initArgParser()
+                  parser.add_argument(
+                      "--target", type=str, required=True, help="Target device (a10/a20/...)"
+                  )
+                  parser.add_argument(
+                      "--no-ksu",
+                      action="store_true",
+                      help="Don't include KernelSU support in kernel",
+                  )
+                  return parser
+
+              def verifyArgs(self):
+                  supplist = ["a10", "a20", "a20e", "a30", "a30s", "a40", "m20", "jackpotlte"]
+                  if not self.args.target in supplist:
+                      logging.error(
+                          f"Invalid target '{self.args.target}'. Supported: {', '.join(supplist)}"
+                      )
+                      return False
+                  return True
+
+              def buildDefconfigList(self) -> "list[str]":
+                  args = self.args
+                  defconfigs = ["exynos7885_defconfig", f"{args.target}.config"]
+                  if args.no_ksu:
+                      defconfigs.append("noksu.config")
+                  return defconfigs
+
+              def additionalMakeArgs(self) -> "list[str]":
+                  jobs = os.environ.get("BUILD_JOBS", "2")
+                  return CompilerClang.ADDITIONALARGS_LLVM_FULL + [f"-j{jobs}"]
+
+              def preBuildInfo(self) -> "dict[str, str]":
+                  args = self.args
+                  return {
+                      "KERNEL_NAME": "RLXKernel_V3-mainline",
+                      "KERNEL_CREATOR": "@rlxhype",
+                      "BUILD_DATE": "2026-11-21",
+                      "TARGET_DEVICE": args.target,
+                      "TARGET_INCLUDES_KSU": not args.no_ksu,
+                  }
+
+              def zipName(self, name: str, time: str):
+                  return f"{name}_{self.args.target}_{time}.zip"
+
+              def anykernelFiles(self) -> "list[str]":
+                  return ["version"]
+
+
+          def main():
+              b = EurekaKernelBuild()
+              b.build()
+
+
+          if __name__ == "__main__":
+              main()
+          PYEOF
+          cat > AnyKernel3/version <<'VEREOF'
+          ====================================================
+                      RLXKERNEL  V3  -  MAINLINE
+          ====================================================
+           Kernel   : RLXKernel_V3-mainline
+           Creator  : @rlxhype
+           Build    : 2026-11-21
+           Base     : android-15 / One UI 7 (Exynos 7885)
+           Chipset  : Exynos 7885 / Mali G71 MP2
+           Android  : OneUI & AOSP ROMs / GSIs
+           Devices  : A10 / A20 / A20E / A30 / A30S / A40
+           Version  : V3 - mainline
+           Root     : KernelSU Next v3.4.0-legacy
+           Fix      : SD-card for One UI 7 (sdcardfs off)
+          ----------------------------------------------------
+                      PERFORMANCE AND GAMING KERNEL
+          ----------------------------------------------------
+           Overclock Big to 2.29 GHz & Little to 1.79 GHz
+           Underclock Big to 208 MHz & Little to 208 MHz
+           Overclock GPU max freq to 1300MHz
+           Balance between performance and battery life
+           Upstream kernel from 4.4.177 / reported 5.10.0-mainline
+          ----------------------------------------------------
+           Support  : Telegram @rlxhype
+          ====================================================
+          VEREOF
+
+      - name: Apply 5.10 VINTF spoof
+        working-directory: kernel
         env:
-          DEFCONFIG: a10.config                       # exynos7885_defconfig + a10.config
+          DEFCONFIG: a10.config
           RELEASE: 5.10.0-RLXKernel_V3-mainline
           MODULE_SPOOF: "1"
-        run: bash spoof.sh
+        run: bash ../spooftool/spoof.sh
 
-      - name: Configure kernel
+      - name: SD fix (from nxtbeta/Equinox config) + generic DT2W
+        working-directory: kernel
+        run: |
+          python3 - <<'PYFIX'
+          from pathlib import Path
+
+          # ---- SD card: exact options used by the working nxtbeta/Equinox kernels ----
+          d = Path('arch/arm64/configs/exynos7885_defconfig')
+          c = d.read_text()
+          opts = "CONFIG_SDCARD_FS=y CONFIG_SDFAT_FS=y CONFIG_SDFAT_DELAYED_META_DIRTY=y CONFIG_SDFAT_ALIGNED_MPAGE_WRITE=y CONFIG_SDFAT_SUPPORT_STLOG=y CONFIG_SDFAT_DEBUG=y CONFIG_SDFAT_DBG_MSG=y CONFIG_SDFAT_STATISTICS=y CONFIG_SDFAT_UEVENT=y CONFIG_MMC_DW_DEBUG=y CONFIG_MMC_DW_PLTFM=y CONFIG_MMC_BLOCK_BOUNCE=y CONFIG_MMC_BLOCK_MINORS=8 CONFIG_FUSE_FS=y".split()
+          for opt in opts:
+              name = opt.split('=')[0]
+              lines = [l for l in c.splitlines()
+                       if l.strip() != opt and not l.startswith(name + '=')
+                       and not l.startswith('# ' + name + ' is not set')]
+              lines.append(opt)
+              c = '\n'.join(lines) + '\n'
+          d.write_text(c)
+          print('SD options applied:', len(opts))
+
+          # ---- DT2W: panel-independent input handler, works with any touch IC ----
+          Path('drivers/input/dt2w.c').write_text("/*\n * RLX generic double-tap-to-wake (panel independent).\n *\n * This is a normal input handler: it listens to every touchscreen that\n * exports BTN_TOUCH / ABS_MT_POSITION_X, so it keeps working after an\n * LCD/touch-panel replacement regardless of the touch IC in use.\n *\n * It only fires while the framebuffer is blanked (or the system is\n * suspended), so double tapping with the screen on never turns it off.\n */\n\n#include <linux/input.h>\n#include <linux/module.h>\n#include <linux/init.h>\n#include <linux/slab.h>\n#include <linux/jiffies.h>\n#include <linux/notifier.h>\n#include <linux/pm_wakeup.h>\n#include <linux/suspend.h>\n#include <linux/fb.h>\n\nstruct rlx_dt2w {\n	struct input_handler handler;\n	struct input_dev *wake_dev;\n	unsigned long last_down;\n	int cur_x, cur_y;\n	int last_x, last_y;\n	bool armed;\n	bool fb_blanked;\n	bool suspended;\n};\n\nstatic struct rlx_dt2w *rlx_dt2w;\n\nstatic inline bool rlx_dt2w_screen_off(struct rlx_dt2w *d)\n{\n	return d->fb_blanked || d->suspended;\n}\n\nstatic void rlx_dt2w_fire(struct rlx_dt2w *d)\n{\n	/* KEY_POWER on a dedicated wakeup-enabled device resumes Android */\n	input_report_key(d->wake_dev, KEY_POWER, 1);\n	input_sync(d->wake_dev);\n	input_report_key(d->wake_dev, KEY_POWER, 0);\n	input_sync(d->wake_dev);\n	pm_wakeup_event(&d->wake_dev->dev, 1000);\n	d->armed = false;\n}\n\nstatic void rlx_dt2w_event(struct input_handle *handle, unsigned int type,\n			   unsigned int code, int value)\n{\n	struct rlx_dt2w *d = handle->handler->private;\n\n	if (type == EV_ABS) {\n		if (code == ABS_MT_POSITION_X || code == ABS_X)\n			d->cur_x = value;\n		else if (code == ABS_MT_POSITION_Y || code == ABS_Y)\n			d->cur_y = value;\n		return;\n	}\n\n	if (type != EV_KEY || code != BTN_TOUCH)\n		return;\n\n	if (value) { /* finger down */\n		unsigned long now = jiffies;\n		int dx = d->cur_x - d->last_x;\n		int dy = d->cur_y - d->last_y;\n\n		if (dx < 0) dx = -dx;\n		if (dy < 0) dy = -dy;\n\n		if (rlx_dt2w_screen_off(d) && d->armed &&\n		    time_before(now, d->last_down + msecs_to_jiffies(400)) &&\n		    dx < 150 && dy < 150) {\n			rlx_dt2w_fire(d);\n		} else {\n			d->armed = true;\n		}\n		d->last_down = now;\n		d->last_x = d->cur_x;\n		d->last_y = d->cur_y;\n	} else {\n		/* release: keep armed so the next press can complete the tap */\n	}\n}\n\nstatic int rlx_dt2w_connect(struct input_handler *handler, struct input_dev *dev,\n			    const struct input_device_id *id)\n{\n	struct input_handle *handle;\n	int error;\n\n	if (rlx_dt2w && dev == rlx_dt2w->wake_dev)\n		return -ENODEV;\n\n	handle = kzalloc(sizeof(*handle), GFP_KERNEL);\n	if (!handle)\n		return -ENOMEM;\n\n	handle->dev = dev;\n	handle->handler = handler;\n	handle->name = \"rlx_dt2w\";\n\n	error = input_register_handle(handle);\n	if (error)\n		goto err_free;\n\n	error = input_open_device(handle);\n	if (error)\n		goto err_unregister;\n\n	return 0;\n\nerr_unregister:\n	input_unregister_handle(handle);\nerr_free:\n	kfree(handle);\n	return error;\n}\n\nstatic void rlx_dt2w_disconnect(struct input_handle *handle)\n{\n	input_close_device(handle);\n	input_unregister_handle(handle);\n	kfree(handle);\n}\n\nstatic const struct input_device_id rlx_dt2w_ids[] = {\n	{\n		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_ABSBIT,\n		.evbit = { BIT_MASK(EV_ABS) },\n		.absbit = { BIT_MASK(ABS_MT_POSITION_X) },\n	},\n	{\n		.flags = INPUT_DEVICE_ID_MATCH_EVBIT | INPUT_DEVICE_ID_MATCH_ABSBIT,\n		.evbit = { BIT_MASK(EV_ABS) },\n		.absbit = { BIT_MASK(ABS_X) },\n	},\n	{ },\n};\nMODULE_DEVICE_TABLE(input, rlx_dt2w_ids);\n\n#ifdef CONFIG_FB\nstatic int rlx_dt2w_fb_notifier(struct notifier_block *nb, unsigned long event,\n				void *data)\n{\n	struct fb_event *evdata = data;\n	int blank;\n\n	if (event != FB_EVENT_BLANK || !rlx_dt2w)\n		return NOTIFY_DONE;\n	if (!evdata || !evdata->data)\n		return NOTIFY_DONE;\n\n	blank = *(int *)evdata->data;\n	rlx_dt2w->fb_blanked = (blank != FB_BLANK_UNBLANK);\n	if (!rlx_dt2w->fb_blanked)\n		rlx_dt2w->armed = false;\n\n	return NOTIFY_OK;\n}\n\nstatic struct notifier_block rlx_dt2w_fb_nb = {\n	.notifier_call = rlx_dt2w_fb_notifier,\n};\n#endif\n\nstatic int rlx_dt2w_pm_notifier(struct notifier_block *nb, unsigned long event,\n				void *unused)\n{\n	if (!rlx_dt2w)\n		return NOTIFY_DONE;\n\n	switch (event) {\n	case PM_SUSPEND_PREPARE:\n		rlx_dt2w->suspended = true;\n		break;\n	case PM_POST_SUSPEND:\n		rlx_dt2w->suspended = false;\n		break;\n	default:\n		break;\n	}\n	return NOTIFY_DONE;\n}\n\nstatic struct notifier_block rlx_dt2w_pm_nb = {\n	.notifier_call = rlx_dt2w_pm_notifier,\n};\n\nstatic int __init rlx_dt2w_init(void)\n{\n	struct rlx_dt2w *d;\n	int err;\n\n	d = kzalloc(sizeof(*d), GFP_KERNEL);\n	if (!d)\n		return -ENOMEM;\n	rlx_dt2w = d;\n\n	d->wake_dev = input_allocate_device();\n	if (!d->wake_dev) {\n		err = -ENOMEM;\n		goto err_free;\n	}\n	d->wake_dev->name = \"rlx_dt2w_wake\";\n	d->wake_dev->phys = \"rlx_dt2w/input0\";\n	set_bit(EV_KEY, d->wake_dev->evbit);\n	set_bit(KEY_POWER, d->wake_dev->keybit);\n\n	err = input_register_device(d->wake_dev);\n	if (err)\n		goto err_free_dev;\n	device_init_wakeup(&d->wake_dev->dev, true);\n\n	d->handler.name = \"rlx_dt2w\";\n	d->handler.event = rlx_dt2w_event;\n	d->handler.connect = rlx_dt2w_connect;\n	d->handler.disconnect = rlx_dt2w_disconnect;\n	d->handler.id_table = rlx_dt2w_ids;\n	d->handler.private = d;\n\n	err = input_register_handler(&d->handler);\n	if (err)\n		goto err_unregister_dev;\n\n#ifdef CONFIG_FB\n	fb_register_client(&rlx_dt2w_fb_nb);\n#endif\n	register_pm_notifier(&rlx_dt2w_pm_nb);\n\n	pr_info(\"RLX DT2W: generic double-tap-to-wake loaded (all touch panels)\\n\");\n	return 0;\n\nerr_unregister_dev:\n	input_unregister_device(d->wake_dev);\nerr_free_dev:\n	input_free_device(d->wake_dev);\nerr_free:\n	kfree(d);\n	rlx_dt2w = NULL;\n	return err;\n}\n\nstatic void __exit rlx_dt2w_exit(void)\n{\n	struct rlx_dt2w *d = rlx_dt2w;\n\n	if (!d)\n		return;\n\n	unregister_pm_notifier(&rlx_dt2w_pm_nb);\n#ifdef CONFIG_FB\n	fb_unregister_client(&rlx_dt2w_fb_nb);\n#endif\n	input_unregister_handler(&d->handler);\n	device_init_wakeup(&d->wake_dev->dev, false);\n	input_unregister_device(d->wake_dev);\n	kfree(d);\n	rlx_dt2w = NULL;\n}\n\nmodule_init(rlx_dt2w_init);\nmodule_exit(rlx_dt2w_exit);\n\nMODULE_LICENSE(\"GPL\");\nMODULE_AUTHOR(\"@rlxhype\");\nMODULE_DESCRIPTION(\"RLX generic panel-independent double tap to wake\");\n")
+
+          k = Path('drivers/input/Kconfig')
+          s = k.read_text()
+          if 'INPUT_RLX_DT2W' not in s:
+              marker = '\nsource "drivers/input/mouse/Kconfig"\n'
+              assert marker in s, 'Kconfig anchor missing'
+              s = s.replace(marker, "\nconfig INPUT_RLX_DT2W\n	bool \"RLX generic double tap to wake\"\n	depends on INPUT && FB\n	help\n	  Panel-independent double tap to wake. Works with any touch IC,\n	  including replacement LCD/touch panels.\n" + marker, 1)
+              k.write_text(s)
+
+          m = Path('drivers/input/Makefile')
+          s = m.read_text()
+          if 'dt2w.o' not in s:
+              marker = 'obj-$(CONFIG_INPUT_EVDEV)\t+= evdev.o\n'
+              assert marker in s, 'Makefile anchor missing'
+              s = s.replace(marker, marker + 'obj-$(CONFIG_INPUT_RLX_DT2W)\t+= dt2w.o\n', 1)
+              m.write_text(s)
+
+          if 'CONFIG_INPUT_RLX_DT2W=y' not in c:
+              d.write_text(c.rstrip('\n') + '\nCONFIG_INPUT_RLX_DT2W=y\n')
+          print('DT2W: OK')
+          PYFIX
+          grep -nE 'SDCARD_FS|SDFAT_FS|SDFAT_USE_FOR|MMC_DW_DEBUG|INPUT_RLX_DT2W' arch/arm64/configs/exynos7885_defconfig
+
+      - name: FAT_VIRTUAL_XATTR backport (from working kernel source)
+        working-directory: kernel
+        run: |
+          python3 - <<'PYFAT'
+          from pathlib import Path
+
+          # xattr.c from the working kernel: virtual SELinux label for FAT
+          Path('fs/fat/xattr.c').write_text("#include <linux/file.h>\n#include <linux/fs.h>\n#include <linux/xattr.h>\n#include <linux/dcache.h>\n#include \"fat.h\"\n\n#ifndef CONFIG_FAT_VIRTUAL_XATTR_SELINUX_LABEL\n#define CONFIG_FAT_VIRTUAL_XATTR_SELINUX_LABEL	(\"undefined\")\n#endif\n\nstatic const char default_xattr[] = CONFIG_FAT_VIRTUAL_XATTR_SELINUX_LABEL;\n\nint fat_setxattr(struct dentry *dentry, const char *name, const void *value, size_t size, int flags) {\n	if (!name || strcmp(name, \"security.selinux\"))\n		return -EOPNOTSUPP;\n	return 0;\n}\n\nssize_t fat_getxattr(struct dentry *dentry, const char *name, void *value, size_t size) {\n	if (!name || strcmp(name, \"security.selinux\"))\n		return -EOPNOTSUPP;\n	if (size > strlen(default_xattr)+1 && value)\n		strcpy(value, default_xattr);\n	return strlen(default_xattr);\n}\n\nssize_t fat_listxattr(struct dentry *dentry, char *list, size_t size) {\n	return 0;\n}\n\nint fat_removexattr(struct dentry *dentry, const char *name) {\n	if (!name || strcmp(name, \"security.selinux\"))\n		return -EOPNOTSUPP;\n	return 0;\n}\n")
+
+          p = Path('fs/fat/Makefile')
+          t = p.read_text()
+          old = 'fat-y := cache.o dir.o fatent.o file.o inode.o misc.o nfs.o'
+          assert old in t, 'fat Makefile anchor missing'
+          p.write_text(t.replace(old, old + ' xattr.o', 1))
+
+          p = Path('fs/fat/Kconfig')
+          t = p.read_text()
+          if 'config FAT_VIRTUAL_XATTR' not in t:
+              p.write_text(t.rstrip('\n') + "\nconfig FAT_VIRTUAL_XATTR\n	bool \"Virtual xattr support for FAT filesystem\"\n	depends on FAT_FS\n	default y\n	help\n	  Modification of FAT filesystem for virtual xattr\n\nconfig FAT_VIRTUAL_XATTR_SELINUX_LABEL\n	string \"Default string for SELinux label\"\n	depends on FAT_FS && FAT_VIRTUAL_XATTR\n	default \"u:object_r:sdcard_external:s0\"\n	help\n	  Set this to the default string for SELinux label.\n")
+
+          p = Path('fs/fat/fat.h')
+          t = p.read_text()
+          if 'fat_setxattr' not in t:
+              assert '/* helper for printk */' in t
+              p.write_text(t.replace('/* helper for printk */', "/* fat/xattr.c */\nextern int fat_setxattr(struct dentry *dentry, const char *name,\n			const void *value, size_t size, int flags);\nextern ssize_t fat_getxattr(struct dentry *dentry, const char *name,\n			void *value, size_t size);\nextern ssize_t fat_listxattr(struct dentry *dentry, char *list, size_t size);\nextern int fat_removexattr(struct dentry *dentry, const char *name);\n\n" + '/* helper for printk */', 1))
+
+          ops = "#ifdef CONFIG_FAT_VIRTUAL_XATTR\n	.setxattr	= fat_setxattr,\n	.getxattr	= fat_getxattr,\n	.listxattr	= fat_listxattr,\n	.removexattr	= fat_removexattr,\n#endif\n"
+          p = Path('fs/fat/file.c')
+          t = p.read_text()
+          a = 'const struct inode_operations fat_file_inode_operations = {\n'
+          assert a in t, 'file.c anchor missing'
+          p.write_text(t.replace(a, a + ops, 1))
+
+          p = Path('fs/fat/namei_vfat.c')
+          t = p.read_text()
+          a = '\t.getattr\t= fat_getattr,\n};'
+          assert a in t, 'namei_vfat.c anchor missing'
+          p.write_text(t.replace(a, '\t.getattr\t= fat_getattr,\n' + ops + '};', 1))
+
+          p = Path('arch/arm64/configs/exynos7885_defconfig')
+          t = p.read_text().rstrip('\n')
+          t += ('\nCONFIG_FAT_FS=y\nCONFIG_VFAT_FS=y\n'
+                'CONFIG_FAT_VIRTUAL_XATTR=y\n'
+                'CONFIG_FAT_VIRTUAL_XATTR_SELINUX_LABEL="u:object_r:sdcard_external:s0"\n')
+          p.write_text(t + '\n')
+          print('FAT_VIRTUAL_XATTR backport: OK')
+          PYFAT
+          grep -nE 'FAT_VIRTUAL_XATTR|VFAT_FS|fat-y' fs/fat/Kconfig fs/fat/Makefile arch/arm64/configs/exynos7885_defconfig | tail -10
+
+      - name: Build ${{ matrix.target }} (KSU)
+        working-directory: kernel
         env:
-          NO_KSU: "0"                                 # 1 => noksu.config fragment əlavə et
-        run: |
-          make O=out ARCH=arm64 exynos7885_defconfig
-          make O=out ARCH=arm64 a10.config
-          if [ "$NO_KSU" = "1" ]; then
-            make O=out ARCH=arm64 noksu.config
-          fi
-          echo "===== kernel release (.config) ====="
-          grep -E 'CONFIG_LOCALVERSION' out/.config || true
+          BUILD_JOBS: 2
+        run: python3 build_kernel.py --target ${{ matrix.target }} --show-output
 
-      - name: Build kernel
-        run: |
-          make -j"$(nproc)" O=out ARCH=arm64 \
-            CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+      - name: Verify KSU
+        working-directory: kernel
+        run: grep -q 'CONFIG_KSU=y' out/.config && echo 'KSU OK'
 
-      - name: Verify spoofed version
+      - name: Verify 5.10 spoof
+        working-directory: kernel
         run: |
           IMG=$(ls out/arch/arm64/boot/Image* 2>/dev/null | head -1 || true)
           echo "Image: $IMG"
           strings "$IMG" 2>/dev/null | grep -m1 '5\.10\.0.*mainline' || \
-            echo "UYARI: Image içində 5.10 tapılmadı"
+            echo "WARNING: 5.10 tapılmadı"
 
-      - name: Package with built-in AnyKernel3
-        run: |
-          for f in Image.gz-dtb Image.gz Image-dtb Image; do
-            if [ -f "out/arch/arm64/boot/$f" ]; then
-              cp "out/arch/arm64/boot/$f" AnyKernel3/
-              echo "Paketləndi: $f"
-              break
-            fi
-          done
-          cd AnyKernel3
-          zip -r9 "$GITHUB_WORKSPACE/RLXKernel_V3-A10-510-spoof.zip" .
-
-      - name: Upload artifact
+      - name: Upload flashable zip
         uses: actions/upload-artifact@v4
         with:
-          name: RLXKernel_V3-A10-510-spoof
-          path: RLXKernel_V3-A10-510-spoof.zip
-          retention-days: 14
+          name: RLXKernel_V3-mainline_510spoof_${{ matrix.target }}
+          path: kernel/RLXKernel_V3-mainline_${{ matrix.target }}_*.zip
+          if-no-files-found: error
