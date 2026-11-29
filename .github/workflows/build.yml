@@ -1,0 +1,85 @@
+name: RLXKernel_V3 - A10 (5.10 spoof)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout kernel source (submodules: AnyKernel3 + KernelSU)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential bc bison flex libssl-dev libncurses-dev \
+            libelf-dev wget git python3 xz-utils zip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Setup Clang
+        run: |
+          wget -q https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/clang-r416183b.tar.gz -O clang.tar.gz
+          mkdir -p "$GITHUB_WORKSPACE/clang"
+          tar -xzf clang.tar.gz -C "$GITHUB_WORKSPACE/clang"
+          echo "$GITHUB_WORKSPACE/clang/bin" >> "$GITHUB_PATH"
+
+      # ----- 5.10 spoof (uname + vendor modul vermagic bypass) -----
+      - name: Apply 5.10 spoof
+        env:
+          DEFCONFIG: a10.config                       # exynos7885_defconfig + a10.config
+          RELEASE: 5.10.0-RLXKernel_V3-mainline
+          MODULE_SPOOF: "1"
+        run: bash spoof.sh
+
+      - name: Configure kernel
+        env:
+          NO_KSU: "0"                                 # 1 => noksu.config fragment əlavə et
+        run: |
+          make O=out ARCH=arm64 exynos7885_defconfig
+          make O=out ARCH=arm64 a10.config
+          if [ "$NO_KSU" = "1" ]; then
+            make O=out ARCH=arm64 noksu.config
+          fi
+          echo "===== kernel release (.config) ====="
+          grep -E 'CONFIG_LOCALVERSION' out/.config || true
+
+      - name: Build kernel
+        run: |
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+      - name: Verify spoofed version
+        run: |
+          IMG=$(ls out/arch/arm64/boot/Image* 2>/dev/null | head -1 || true)
+          echo "Image: $IMG"
+          strings "$IMG" 2>/dev/null | grep -m1 '5\.10\.0.*mainline' || \
+            echo "UYARI: Image içində 5.10 tapılmadı"
+
+      - name: Package with built-in AnyKernel3
+        run: |
+          for f in Image.gz-dtb Image.gz Image-dtb Image; do
+            if [ -f "out/arch/arm64/boot/$f" ]; then
+              cp "out/arch/arm64/boot/$f" AnyKernel3/
+              echo "Paketləndi: $f"
+              break
+            fi
+          done
+          cd AnyKernel3
+          zip -r9 "$GITHUB_WORKSPACE/RLXKernel_V3-A10-510-spoof.zip" .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RLXKernel_V3-A10-510-spoof
+          path: RLXKernel_V3-A10-510-spoof.zip
+          retention-days: 14
