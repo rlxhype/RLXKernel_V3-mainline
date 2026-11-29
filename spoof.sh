@@ -11,13 +11,12 @@
 # Əlavə olaraq vendor .ko modullarının vermagic yoxlaması atlanır (MODULE_SPOOF=1).
 # Atlanmasa: "Invalid module format: vermagic mismatch" => WiFi/kamera/dtb modulları yüklənməz.
 #
-# Normal kernelə qayıtmaq üçün:
-#   DEFCONFIG=a10.config MODULE_SPOOF=0 RELEASE=4.4.302-A10 bash spoof.sh
-# (və ya repo-nu təzədən clone et — yamaqlar yalnız işçi qovluğundadır).
+# Normal kernelə qayıtmaq üçün spoof addımını workflow-dan sil / bu skripti işlətmə.
+# Source hər build-da təzədən checkout olunur — yamaqlar işçi qovluğunda qalır.
 #
 set -euo pipefail
 
-DEFCONFIG="${DEFCONFIG:-a10_defconfig}"           # <<< öz defconfig adın
+DEFCONFIG="${DEFCONFIG:-a10.config}"              # exynos7885_defconfig + a10.config fragmenti
 RELEASE="${RELEASE:-5.10.0-RLXKernel_V3-mainline}"
 MODULE_SPOOF="${MODULE_SPOOF:-1}"
 
@@ -48,7 +47,11 @@ sed -i -E \
 
 grep -q '^EXTRAVERSION' "$MAKEFILE" || echo "EXTRAVERSION = ${extra}" >> "$MAKEFILE"
 
-# ---------- 2. defconfig: LOCALVERSION təmizlə, git '+' əlavə olunmasın ----------
+# ---------- 2. localversion* və defconfig: heç bir əlavə suffix qalmasın ----------
+# android-15 branch-ındakı localversion = -EurekaV3, localversion-cip = -cip110
+: > localversion
+: > localversion-cip
+
 sed -i '/^CONFIG_LOCALVERSION=/d' "$CFG"
 sed -i '/^CONFIG_LOCALVERSION_AUTO=/d' "$CFG"
 cat >> "$CFG" <<'EOF'
