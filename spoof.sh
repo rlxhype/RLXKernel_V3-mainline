@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# RLXKernel_V3 / Galaxy A10 — "5.10 görünümü" spoof
+# RLXKernel_V3 / Galaxy A10 — "5.10 görünümü" spoof (DOĞRU ÜSUL)
 #
 #   uname -r  =>  5.10.0-RLXKernel_V3-mainline
 #
-# AOSP libvintf məntiqi:
-#   RuntimeInfo-target.cpp:100  uname release "-mainline" ilə bitərsə mIsMainline = true
-#   RuntimeInfo.cpp:101-106     mainline kernel üçün BÜTÜN <kernel> tələbləri SKIP edilir
-# => 5.10 görünümü + "-mainline" = VINTF kernel/config yoxlamasından tam bypass.
+# ⚠️  VERSION / PATCHLEVEL / SUBLEVEL DƏYİŞMİRİK!
+#     Əgər dəyişsək LINUX_VERSION_CODE 5.10 olur və 4.4 source-da:
+#       - fs/sdfat/sdfat.c  -> <linux/iversion.h> (yoxdur) => BUILD FAIL
+#       - KernelSU manual hookları 5.10 imzaları ilə compile olur => MOUNT FAIL
 #
-# Əlavə olaraq vendor .ko modullarının vermagic yoxlaması atlanır (MODULE_SPOOF=1).
-# Atlanmasa: "Invalid module format: vermagic mismatch" => WiFi/kamera/dtb modulları yüklənməz.
-#
-# Normal kernelə qayıtmaq üçün spoof addımını workflow-dan sil / bu skripti işlətmə.
-# Source hər build-da təzədən checkout olunur — yamaqlar işçi qovluğunda qalır.
+# Biz yalnız "include/config/kernel.release" / "UTS_RELEASE" string-ini override edirik.
+# AOSP libvintf: release "-mainline" ilə bitirsə bütün <kernel> tələbləri SKIP (RuntimeInfo.cpp:101-106).
+# Vendor .ko vermagic yoxlaması da atlanır ki, 4.4 modulları 5.10 görünümü ilə yüklənsin.
 #
 set -euo pipefail
 
@@ -30,28 +28,25 @@ CFG="arch/arm64/configs/${DEFCONFIG}"
     exit 1
 }
 
-# ---------- 1. uname versiyasını 5.10 et ----------
-major="${RELEASE%%.*}"
-rest="${RELEASE#*.}"
-minor="${rest%%.*}"
-rest="${rest#*.}"
-sub="${rest%%-*}"
-extra="-${rest#*-}"
+# ---------- 1. YALNIZ release string override (LINUX_VERSION_CODE qorunur) ----------
+# Köhnə override varsa təmizlə (idempotent).
+sed -i '/^# RLX_SPOOF_RELEASE_BEGIN$/,/^# RLX_SPOOF_RELEASE_END$/d' "$MAKEFILE"
+cat >> "$MAKEFILE" <<EOF
+# RLX_SPOOF_RELEASE_BEGIN
+define filechk_kernel.release
+    echo "${RELEASE}"
+endef
+# RLX_SPOOF_RELEASE_END
+EOF
 
-sed -i -E \
-    -e "s/^VERSION[[:space:]]*=.*/VERSION = ${major}/" \
-    -e "s/^PATCHLEVEL[[:space:]]*=.*/PATCHLEVEL = ${minor}/" \
-    -e "s/^SUBLEVEL[[:space:]]*=.*/SUBLEVEL = ${sub}/" \
-    -e "s/^EXTRAVERSION[[:space:]]*=.*/EXTRAVERSION = ${extra}/" \
-    "$MAKEFILE"
+# Generated faylları sil ki, yeni release string mütləq yazılsın.
+rm -f include/config/kernel.release include/generated/utsrelease.h
 
-grep -q '^EXTRAVERSION' "$MAKEFILE" || echo "EXTRAVERSION = ${extra}" >> "$MAKEFILE"
-
-# ---------- 2. localversion* və defconfig: heç bir əlavə suffix qalmasın ----------
-# android-15 branch-ındakı localversion = -EurekaV3, localversion-cip = -cip110
+# ---------- 2. localversion* faylları boşalt (-EurekaV3 / -cip110 əlavə olunmasın) ----------
 : > localversion
 : > localversion-cip
 
+# ---------- 3. defconfig: CONFIG_LOCALVERSION təmiz, git '+' yox ----------
 sed -i '/^CONFIG_LOCALVERSION=/d' "$CFG"
 sed -i '/^CONFIG_LOCALVERSION_AUTO=/d' "$CFG"
 cat >> "$CFG" <<'EOF'
@@ -59,7 +54,7 @@ CONFIG_LOCALVERSION=""
 # CONFIG_LOCALVERSION_AUTO is not set
 EOF
 
-# ---------- 3. vendor modullarının vermagic yoxlamasını atla ----------
+# ---------- 4. vendor modullarının vermagic yoxlamasını atla ----------
 if [[ "$MODULE_SPOOF" == "1" ]]; then
     patched=0
     for f in kernel/module/main.c kernel/module.c; do
@@ -73,9 +68,10 @@ if [[ "$MODULE_SPOOF" == "1" ]]; then
     done
     [[ "$patched" == "1" ]] || echo "  UYARI: same_magic tapılmadı — vermagic yaması qoyulmadı" >&2
 else
-    echo "  MODULE_SPOOF=0 — vermagic yoxlaması AKTİV (modullar uyuşmayacaq)"
+    echo "  MODULE_SPOOF=0 — vermagic yoxlaması AKTİV"
 fi
 
 echo "===== spoof hazır ====="
-grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL|EXTRAVERSION)[[:space:]]*=' "$MAKEFILE"
-echo "Gözlənilən uname -r: ${RELEASE}"
+grep -A3 '# RLX_SPOOF_RELEASE_BEGIN' "$MAKEFILE"
+echo "uname -r gözlənilən: ${RELEASE}"
+echo "LINUX_VERSION_CODE: dəyişmədi (VERSION/PATCHLEVEL/SUBLEVEL toxunulmadı)"
