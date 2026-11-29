@@ -259,13 +259,21 @@ jobs:
           BUILD_JOBS: 2
         run: python3 build_kernel.py --target ${{ matrix.target }} --show-output
 
-      - name: Verify KSU
-        working-directory: kernel
-        run: grep -q 'CONFIG_KSU=y' out/.config && echo 'KSU OK'
-
-      - name: Verify 5.10 spoof
+      - name: Verify KSU (mount-ready)
         working-directory: kernel
         run: |
+          grep -q '^CONFIG_KSU=y' out/.config
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config
+          grep -q '^CONFIG_OVERLAY_FS=y' out/.config
+          echo 'KSU + mount-ready: OK'
+
+      - name: Verify 5.10 spoof (və LINUX_VERSION_CODE qorunub)
+        working-directory: kernel
+        run: |
+          echo '--- UTS_RELEASE ---'
+          grep -n 'UTS_RELEASE' out/include/generated/utsrelease.h 2>/dev/null || true
+          echo '--- LINUX_VERSION_CODE (4.4 qalmalıdır, 5.10 olmamalıdır) ---'
+          grep -n 'LINUX_VERSION_CODE' out/include/generated/version.h 2>/dev/null || true
           IMG=$(ls out/arch/arm64/boot/Image* 2>/dev/null | head -1 || true)
           echo "Image: $IMG"
           strings "$IMG" 2>/dev/null | grep -m1 '5\.10\.0.*mainline' || \
